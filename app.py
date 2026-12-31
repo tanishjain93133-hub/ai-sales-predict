@@ -365,107 +365,143 @@ def generate_sample_data():
 # ---------------------------------------------------------
 # FUZZY COLUMN DETECTOR & PREPROCESSOR
 # ---------------------------------------------------------
+def _clean_numeric(series):
+    """Strip currency symbols, commas, and whitespace before numeric parsing."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors='coerce')
+    cleaned = series.astype(str).str.replace(r'[₹$£€,\s]', '', regex=True)
+    return pd.to_numeric(cleaned, errors='coerce')
+
+
 def preprocess_dataset(df):
-    cols = df.columns.tolist()
-    
-    date_patterns = ['date', 'time', 'period', 'year', 'month', 'dt']
-    qty_patterns = ['qty', 'quantity', 'units', 'volume', 'count', 'item_count']
-    price_patterns = ['price', 'rate', 'cost_per_unit', 'unitprice', 'val_per_unit']
-    sales_patterns = ['sales', 'revenue', 'amount', 'turnover', 'income', 'value', 'total']
-    prod_patterns = ['product', 'item', 'category', 'sku', 'prod']
-    country_patterns = ['country', 'nation', 'cntry', 'dest']
+    cols = [str(c) for c in df.columns.tolist()]
+    clean_df = df.copy()
+    clean_df.columns = cols
+
+    # Priority-ordered patterns; each matched column is claimed exclusively
+    date_patterns = ['order_date', 'orderdate', 'sale_date', 'saledate', 'date', 'datetime', 'timestamp', 'period', 'dt', 'time']
+    order_id_patterns = ['order_id', 'orderid', 'invoice_no', 'invoiceno', 'invoice_id', 'transaction_id', 'txn_id', 'bill_no', 'order_no']
+    sales_patterns = ['revenue', 'total_sales', 'total_amount', 'total_price', 'net_sales', 'gross_sales', 'sales', 'amount', 'turnover', 'income', 'total', 'value']
+    price_patterns = ['unit_price', 'unitprice', 'price_per_unit', 'cost_per_unit', 'val_per_unit', 'price', 'rate', 'mrp']
+    qty_patterns = ['quantity', 'qty', 'units_sold', 'units', 'volume', 'item_count', 'count']
+    prod_patterns = ['product_name', 'product', 'item_name', 'item', 'sku', 'category', 'sub_category', 'prod']
+    country_patterns = ['country', 'nation', 'cntry', 'market']
     region_patterns = ['region', 'state', 'province', 'territory', 'location', 'zone', 'area', 'city']
-    
+
+    used_cols = set()
+
     def find_match(patterns, col_list):
+        available = [c for c in col_list if c not in used_cols]
+        # Exact match first (case-insensitive)
         for pattern in patterns:
-            for col in col_list:
-                if pattern in col.lower():
+            for col in available:
+                if col.strip().lower() == pattern:
+                    used_cols.add(col)
+                    return col
+        # Substring match next
+        for pattern in patterns:
+            for col in available:
+                if pattern in col.strip().lower():
+                    used_cols.add(col)
                     return col
         return None
-        
+
     date_col = find_match(date_patterns, cols)
-    qty_col = find_match(qty_patterns, cols)
-    price_col = find_match(price_patterns, cols)
+    order_id_col = find_match(order_id_patterns, cols)
     sales_col = find_match(sales_patterns, cols)
+    price_col = find_match(price_patterns, cols)
+    qty_col = find_match(qty_patterns, cols)
     prod_col = find_match(prod_patterns, cols)
     country_col = find_match(country_patterns, cols)
-    
-    remaining_cols = [c for c in cols if c != country_col] if country_col else cols
-    region_col = find_match(region_patterns, remaining_cols)
-    
+    region_col = find_match(region_patterns, cols)
+
     if not date_col:
         for c in cols:
-            try:
-                pd.to_datetime(df[c].head(5))
-                date_col = c
-                break
-            except:
+            if c in used_cols:
                 continue
-                
+            try:
+                parsed = pd.to_datetime(clean_df[c].head(10), errors='coerce')
+                if parsed.notna().sum() >= max(1, min(3, len(clean_df))):
+                    date_col = c
+                    used_cols.add(c)
+                    break
+            except Exception:
+                continue
+
     rename_dict = {}
     if date_col: rename_dict[date_col] = 'Date'
-    if qty_col: rename_dict[qty_col] = 'Quantity'
-    if price_col: rename_dict[price_col] = 'UnitPrice'
+    if order_id_col: rename_dict[order_id_col] = 'OrderID'
     if sales_col: rename_dict[sales_col] = 'RawSales'
+    if price_col: rename_dict[price_col] = 'UnitPrice'
+    if qty_col: rename_dict[qty_col] = 'Quantity'
     if prod_col: rename_dict[prod_col] = 'Product'
     if country_col: rename_dict[country_col] = 'Country'
     if region_col: rename_dict[region_col] = 'Region'
-    
-    clean_df = df.copy()
+
     clean_df = clean_df.rename(columns=rename_dict)
-    
+
     if 'Date' not in clean_df.columns:
         clean_df['Date'] = pd.date_range(start='2025-01-01', periods=len(clean_df), freq='D')
+    else:
+        parsed_dates = pd.to_datetime(clean_df['Date'], errors='coerce')
+        if parsed_dates.isna().mean() > 0.5:
+            parsed_dates = pd.to_datetime(clean_df['Date'], errors='coerce', dayfirst=True)
+        clean_df['Date'] = parsed_dates
+
+    # Only use values from the uploaded file; never fabricate fake countries/regions
     if 'Product' not in clean_df.columns:
-        clean_df['Product'] = 'Global Product'
-        
-    # Auto-detection & auto-imputation of Country
+        clean_df['Product'] = 'All Products'
     if 'Country' not in clean_df.columns:
-        # Impute Country with balanced sample values India, USA, UK
-        countries_sample = ['USA', 'India', 'UK']
-        clean_df['Country'] = [countries_sample[i % 3] for i in range(len(clean_df))]
-        
+        clean_df['Country'] = 'All'
     if 'Region' not in clean_df.columns:
-        regions_map = {'USA': 'California', 'India': 'Maharashtra', 'UK': 'England'}
-        clean_df['Region'] = clean_df['Country'].map(regions_map).fillna('Global Region')
-        
-    # Standardize data types safely
-    clean_df['Date'] = pd.to_datetime(clean_df['Date'], errors='coerce')
+        clean_df['Region'] = 'All'
+
     clean_df['Product'] = clean_df['Product'].astype(str).str.strip().replace(['nan', 'None', ''], 'Unknown Product')
     clean_df['Region'] = clean_df['Region'].astype(str).str.strip().replace(['nan', 'None', ''], 'Unknown Region')
     clean_df['Country'] = clean_df['Country'].astype(str).str.strip().replace(['nan', 'None', ''], 'Unknown Country')
-    
-    # Strict Quantity and UnitPrice conversion
-    if 'Quantity' in clean_df.columns and 'UnitPrice' in clean_df.columns:
-        clean_df['Quantity'] = pd.to_numeric(clean_df['Quantity'], errors='coerce').fillna(1).astype(int)
-        clean_df['UnitPrice'] = pd.to_numeric(clean_df['UnitPrice'], errors='coerce').fillna(0.0).astype(float)
-        clean_df['Revenue'] = clean_df['Quantity'] * clean_df['UnitPrice']
-    elif 'RawSales' in clean_df.columns:
-        clean_df['Revenue'] = pd.to_numeric(clean_df['RawSales'], errors='coerce').fillna(0.0).astype(float)
-        clean_df['Quantity'] = 1
-        clean_df['UnitPrice'] = clean_df['Revenue']
-    else:
-        sales_col_alt = find_match(['sales'], cols)
-        if sales_col_alt and sales_col_alt in clean_df.columns:
-            clean_df['Revenue'] = pd.to_numeric(clean_df[sales_col_alt], errors='coerce').fillna(0.0).astype(float)
+
+    # Revenue, Quantity, and UnitPrice calculation respecting actual uploaded data
+    if 'RawSales' in clean_df.columns:
+        clean_df['Revenue'] = _clean_numeric(clean_df['RawSales']).fillna(0.0).astype(float)
+        if 'Quantity' in clean_df.columns:
+            clean_df['Quantity'] = _clean_numeric(clean_df['Quantity']).fillna(1).clip(lower=1).astype(int)
         else:
-            clean_df['Revenue'] = 1000.00
+            clean_df['Quantity'] = 1
+        if 'UnitPrice' in clean_df.columns:
+            clean_df['UnitPrice'] = _clean_numeric(clean_df['UnitPrice']).fillna(0.0).astype(float)
+        else:
+            clean_df['UnitPrice'] = np.where(
+                clean_df['Quantity'] > 0,
+                clean_df['Revenue'] / clean_df['Quantity'],
+                clean_df['Revenue']
+            ).round(2)
+    elif 'Quantity' in clean_df.columns and 'UnitPrice' in clean_df.columns:
+        clean_df['Quantity'] = _clean_numeric(clean_df['Quantity']).fillna(1).astype(int)
+        clean_df['UnitPrice'] = _clean_numeric(clean_df['UnitPrice']).fillna(0.0).astype(float)
+        clean_df['Revenue'] = clean_df['Quantity'] * clean_df['UnitPrice']
+    elif 'UnitPrice' in clean_df.columns:
+        clean_df['UnitPrice'] = _clean_numeric(clean_df['UnitPrice']).fillna(0.0).astype(float)
         clean_df['Quantity'] = 1
-        clean_df['UnitPrice'] = clean_df['Revenue']
-        
+        clean_df['Revenue'] = clean_df['UnitPrice']
+    else:
+        clean_df['Quantity'] = 1
+        clean_df['UnitPrice'] = 0.0
+        clean_df['Revenue'] = 0.0
+
     clean_df = clean_df.dropna(subset=['Date', 'Revenue'])
     clean_df = clean_df.sort_values('Date').reset_index(drop=True)
-    
+
     mapped_log = {
         'Date': date_col or 'Generated Date',
-        'Product': prod_col or 'Generated Product',
-        'Country': country_col or 'Auto-created (USA, India, UK)',
-        'Region': region_col or 'Auto-created Regions',
+        'OrderID': order_id_col or 'Row-level orders',
+        'Product': prod_col or 'All Products (not in file)',
+        'Country': country_col or 'All (not in file)',
+        'Region': region_col or 'All (not in file)',
         'Quantity': qty_col or 'Assumed 1 Unit',
-        'UnitPrice': price_col or 'Assumed Sales Amount',
-        'Revenue': 'Calculated strictly (Quantity * UnitPrice)'
+        'UnitPrice': price_col or 'Derived from Revenue / Quantity',
+        'Revenue': sales_col or 'Calculated (Quantity * UnitPrice)'
     }
-    
+
     return clean_df, mapped_log
 
 # ---------------------------------------------------------
@@ -502,17 +538,20 @@ def sanitize_edited_df(df):
         sanitized['Region'] = sanitized['Country']
         
     if 'Quantity' in sanitized.columns:
-        sanitized['Quantity'] = pd.to_numeric(sanitized['Quantity'], errors='coerce').fillna(1).astype(int)
+        sanitized['Quantity'] = _clean_numeric(sanitized['Quantity']).fillna(1).astype(int)
     else:
         sanitized['Quantity'] = 1
         
     if 'UnitPrice' in sanitized.columns:
-        sanitized['UnitPrice'] = pd.to_numeric(sanitized['UnitPrice'], errors='coerce').fillna(0.0).astype(float)
+        sanitized['UnitPrice'] = _clean_numeric(sanitized['UnitPrice']).fillna(0.0).astype(float)
     else:
         sanitized['UnitPrice'] = 100.00
         
-    # Strict Business Logic
-    sanitized['Revenue'] = sanitized['Quantity'] * sanitized['UnitPrice']
+    # Preserve explicit Revenue if present and valid; otherwise calculate Quantity * UnitPrice
+    if 'Revenue' in sanitized.columns:
+        sanitized['Revenue'] = _clean_numeric(sanitized['Revenue']).fillna(sanitized['Quantity'] * sanitized['UnitPrice']).astype(float)
+    else:
+        sanitized['Revenue'] = sanitized['Quantity'] * sanitized['UnitPrice']
     return sanitized
 
 # ---------------------------------------------------------
@@ -828,6 +867,8 @@ raw_df = st.session_state['raw_df']
 # ---------------------------------------------------------
 # INTERACTIVE CASCADING SIDEBAR FILTERS
 # ---------------------------------------------------------
+filter_state_key = st.session_state.get('active_file_key') or 'mock'
+
 st.sidebar.markdown('<div class="sidebar-panel">', unsafe_allow_html=True)
 st.sidebar.markdown("<h4 style='margin-top:0; font-size:0.9rem; color:#34d399;'>NEURAL FILTERS</h4>", unsafe_allow_html=True)
 
@@ -838,34 +879,54 @@ selected_currency = st.sidebar.radio(
     horizontal=True
 )
 
-# 1. Country Selection (Cascading top-layer)
+# 1. Country Selection (Cascading top-layer, strictly from active dataset)
 available_countries = sorted(raw_df['Country'].unique().tolist())
-selected_countries = st.sidebar.multiselect("Countries (Default All):", available_countries, default=available_countries)
+selected_countries = st.sidebar.multiselect(
+    "Countries (Default All):",
+    available_countries,
+    default=available_countries,
+    key=f"countries_{filter_state_key}"
+)
 
 # Fallback to all if empty
 active_countries = selected_countries if selected_countries else available_countries
 
 # 2. Region Selector (Cascading sub-layer based on selected countries)
 available_regions = sorted(raw_df[raw_df['Country'].isin(active_countries)]['Region'].unique().tolist())
-selected_regions = st.sidebar.multiselect("Regions/States (Default All):", available_regions, default=available_regions)
+selected_regions = st.sidebar.multiselect(
+    "Regions/States (Default All):",
+    available_regions,
+    default=available_regions,
+    key=f"regions_{filter_state_key}"
+)
 
 # Fallback to all matching if empty
 active_regions = selected_regions if selected_regions else available_regions
 
 # 3. Product filter
 available_products = sorted(raw_df['Product'].unique().tolist())
-selected_products = st.sidebar.multiselect("Products (Default All):", available_products, default=available_products)
+selected_products = st.sidebar.multiselect(
+    "Products (Default All):",
+    available_products,
+    default=available_products,
+    key=f"products_{filter_state_key}"
+)
 active_products = selected_products if selected_products else available_products
 
 # 4. Date filter
 min_date = raw_df['Date'].min().to_pydatetime() if not raw_df.empty else datetime(2025, 1, 1)
 max_date = raw_df['Date'].max().to_pydatetime() if not raw_df.empty else datetime(2025, 12, 31)
-start_filter, end_filter = st.sidebar.slider(
-    "Date Range Selection:",
-    min_value=min_date,
-    max_value=max_date,
-    value=(min_date, max_date)
-)
+if min_date < max_date:
+    start_filter, end_filter = st.sidebar.slider(
+        "Date Range Selection:",
+        min_value=min_date,
+        max_value=max_date,
+        value=(min_date, max_date),
+        key=f"date_range_{filter_state_key}"
+    )
+else:
+    start_filter, end_filter = min_date, max_date
+    st.sidebar.info(f"Date: {min_date.strftime('%Y-%m-%d')}")
 
 # 5. Month filter
 available_months = sorted(list(raw_df['Date'].dt.month.unique()))
@@ -875,7 +936,8 @@ selected_months_num = st.sidebar.multiselect(
     "Specific Months of Year:", 
     options=available_months, 
     default=available_months,
-    format_func=lambda x: month_names[x]
+    format_func=lambda x: month_names[x],
+    key=f"months_{filter_state_key}"
 )
 
 st.sidebar.markdown("</div>", unsafe_allow_html=True)
@@ -936,7 +998,10 @@ st.markdown(header_html, unsafe_allow_html=True)
 # METRIC/KPI CARD DISPLAY GRID (Strict Revenue Calculations)
 # ---------------------------------------------------------
 total_revenue = filtered_df['Revenue'].sum() if not filtered_df.empty else 0
-total_orders = len(filtered_df) if not filtered_df.empty else 0
+if 'OrderID' in filtered_df.columns and not filtered_df.empty:
+    total_orders = int(filtered_df['OrderID'].nunique())
+else:
+    total_orders = len(filtered_df) if not filtered_df.empty else 0
 aov_value = (total_revenue / total_orders) if total_orders > 0 else 0
 
 prod_grp = filtered_df.groupby('Product')['Revenue'].sum()
@@ -1442,7 +1507,7 @@ with tab_data:
         st.session_state['raw_df'],
         num_rows="dynamic",
         use_container_width=True,
-        key="data_editor_widget"
+        key=f"data_editor_widget_{filter_state_key}"
     )
     
     # Save back & trigger hot-reload on edit changes
