@@ -1366,6 +1366,38 @@ def generate_pdf_report(
         delivered_rev = None
         delivered_rev_str = "N/A (no status column)"
 
+    from matplotlib.ticker import FuncFormatter
+
+    def _axis_formatter(max_val):
+        def _fmt(val, _pos):
+            if currency_symbol == '₹':
+                if max_val >= 1e7:
+                    return f"₹{val / 1e7:.1f} Cr"
+                if max_val >= 1e5:
+                    return f"₹{val / 1e5:.1f} L"
+                return f"₹{val:,.0f}"
+            else:
+                if max_val >= 1e6:
+                    return f"${val / 1e6:.1f}M"
+                if max_val >= 1e3:
+                    return f"${val / 1e3:.0f}K"
+                return f"${val:,.0f}"
+        return FuncFormatter(_fmt)
+
+    # Compute product-level month-on-month growth %
+    prod_mom_list = []
+    for prod in filtered_df['Product'].unique():
+        p_df = filtered_df[filtered_df['Product'] == prod]
+        p_m = p_df.groupby(p_df['Date'].dt.to_period('M'))['Revenue'].sum().sort_index()
+        if len(p_m) >= 2 and p_m.iloc[-2] > 0:
+            mom_pct = float(((p_m.iloc[-1] - p_m.iloc[-2]) / p_m.iloc[-2]) * 100)
+            prod_mom_list.append((str(prod), mom_pct))
+    prod_mom_list.sort(key=lambda x: x[1], reverse=True)
+    fastest_growing_prod, fastest_growth_pct = prod_mom_list[0] if prod_mom_list else (str(best_selling_prod), 0.0)
+    neg_prods = [(p, g) for p, g in sorted(prod_mom_list, key=lambda x: x[1]) if g < 0]
+
+    reg_share_pct = (filtered_df[filtered_df['Region'] == best_selling_region]['Revenue'].sum() / total_revenue * 100) if (total_revenue > 0 and best_selling_region != "N/A") else 0.0
+
     story = []
 
     # ---------------- PAGE 1: SUMMARY ----------------
@@ -1406,7 +1438,7 @@ def generate_pdf_report(
     if delivered_rev is not None:
         deliv_pct = (delivered_rev / total_revenue * 100) if total_revenue > 0 else 0.0
         key_points.append(f"Delivered Revenue stands at {delivered_rev_str}, representing {deliv_pct:.1f}% of Gross Order Value.")
-    key_points.append(f"{best_selling_prod} is the highest-earning product, while {best_selling_region} leads regional sales ({_strip_md(insights['best_region'])}).")
+    key_points.append(f"{best_selling_prod} is the highest-earning product, while {best_selling_region} leads regional sales ({reg_share_pct:.1f}% share).")
     if top_city != "N/A":
         key_points.append(f"{top_city} is the top-performing city in the selected period.")
     key_points.append(f"Recent month-over-month revenue change is {insights['monthly_growth']:+.1f}%, with peak sales recorded in {insights['best_month']}.")
@@ -1435,6 +1467,7 @@ def generate_pdf_report(
     if not m_rev.empty:
         ax1.bar(m_rev['Month'].dt.strftime('%b %y'), m_rev['Revenue'], color='#6366f1')
         ax1.tick_params(axis='x', rotation=30, labelsize=7)
+        ax1.yaxis.set_major_formatter(_axis_formatter(float(m_rev['Revenue'].max())))
     ax1.set_title("Monthly Revenue", fontsize=9, fontweight='bold')
     ax1.set_ylabel(f"Revenue ({currency_symbol})", fontsize=7.5)
     ax1.tick_params(axis='y', labelsize=7)
@@ -1446,6 +1479,7 @@ def generate_pdf_report(
     fig2, ax2 = plt.subplots(figsize=(4.4, 2.9))
     if not p_rev.empty:
         ax2.barh(p_rev.index.astype(str), p_rev.values, color='#06b6d4')
+        ax2.xaxis.set_major_formatter(_axis_formatter(float(p_rev.max())))
     ax2.set_title("Product-wise Revenue", fontsize=9, fontweight='bold')
     ax2.set_xlabel(f"Revenue ({currency_symbol})", fontsize=7.5)
     ax2.tick_params(labelsize=7)
@@ -1459,11 +1493,12 @@ def generate_pdf_report(
         top5 = c_rev.iloc[:5]
         other_sum = c_rev.iloc[5:].sum()
         c_rev = pd.concat([top5, pd.Series({'Other': other_sum})])
-    fig3, ax3 = plt.subplots(figsize=(4.4, 2.9))
+    fig3, ax3 = plt.subplots(figsize=(3.4, 3.4))
     if not c_rev.empty and c_rev.sum() > 0:
         ax3.pie(c_rev.values, labels=c_rev.index.astype(str), autopct='%1.1f%%', pctdistance=0.78, wedgeprops=dict(width=0.42), textprops={'fontsize': 7})
+    ax3.set_aspect('equal')
     ax3.set_title(f"{group_col}-wise Revenue Share", fontsize=9, fontweight='bold')
-    img3 = _fig_to_img(fig3)
+    img3 = _fig_to_img(fig3, w_mm=62, h_mm=62)
 
     # Chart 4: Month-on-Month Growth % Line Chart
     fig4, ax4 = plt.subplots(figsize=(4.4, 2.9))
@@ -1504,10 +1539,16 @@ def generate_pdf_report(
     story.append(Paragraph("Where Growth Happened & Where It Dropped", h2_style))
     best_m = m_rev.loc[m_rev['Revenue'].idxmax(), 'Month'].strftime('%b %Y') if not m_rev.empty else "N/A"
     worst_m = m_rev.loc[m_rev['Revenue'].idxmin(), 'Month'].strftime('%b %Y') if not m_rev.empty else "N/A"
-    low_city = filtered_df.groupby(group_col)['Revenue'].sum().idxmin() if not filtered_df.empty else "N/A"
+    grp_totals = filtered_df.groupby(group_col)['Revenue'].sum() if not filtered_df.empty else pd.Series(dtype=float)
+    low_city = grp_totals.idxmin() if not grp_totals.empty else "N/A"
+    low_city_rev = float(grp_totals.min()) if not grp_totals.empty else 0.0
+    low_city_dec = 2 if (abs(low_city_rev) < 10000 and round(low_city_rev, 2) % 1 != 0) else 0
+    low_city_rev_str = format_currency(low_city_rev, currency_symbol, decimals=low_city_dec)
+    neg_prods_str = ", ".join(f"{p} ({g:+.1f}%)" for p, g in neg_prods) if neg_prods else "None (all products flat or growing)"
+
     story.append(Paragraph(f"• Month: Highest revenue in {best_m}; lowest revenue in {worst_m}.", body_style))
-    story.append(Paragraph(f"• Product: Fastest growing is {insights['growing_product']}; attention needed for: {insights['declining_product']}.", body_style))
-    story.append(Paragraph(f"• {group_col}: Strongest in {top_city if group_col == 'City' else best_selling_region}; lowest volume in {low_city}.", body_style))
+    story.append(Paragraph(f"• Product: Fastest growing (MoM) is {fastest_growing_prod} ({fastest_growth_pct:+.1f}%); negative MoM growth: {neg_prods_str}.", body_style))
+    story.append(Paragraph(f"• {group_col}: Strongest in {top_city if group_col == 'City' else best_selling_region}; lowest revenue in {low_city} ({low_city_rev_str}).", body_style))
 
     story.append(Paragraph("Order Status Split", h2_style))
     if has_status:
@@ -1536,31 +1577,25 @@ def generate_pdf_report(
         story.append(Paragraph("No Order Status column found in the current dataset.", small_style))
 
     story.append(Paragraph("3 Practical Recommendations", h2_style))
-    recs = [
-        f"Focus inventory and marketing budget on {insights['growing_product']} and {best_selling_prod} ahead of peak demand in {insights['best_month']}.",
-        f"Strengthen fulfillment in {top_city if top_city != 'N/A' else best_selling_region} while auditing lower-performing {group_col.lower()} ({low_city}) for delivery or pricing friction.",
-        "Monitor returns and cancellations closely to maximize Delivered Revenue as a share of Gross Order Value."
-    ]
-    for idx, rec in enumerate(recs, 1):
-        story.append(Paragraph(f"{idx}. {rec}", body_style))
+    if fastest_growing_prod != str(best_selling_prod):
+        rec1 = f"Prioritize inventory and marketing for fastest-growing {fastest_growing_prod} ({fastest_growth_pct:+.1f}% MoM) and top-earning {best_selling_prod} ahead of peak demand in {insights['best_month']}."
+    else:
+        rec1 = f"Prioritize inventory and marketing for {best_selling_prod} (top revenue and fastest growing at {fastest_growth_pct:+.1f}% MoM) ahead of peak demand in {insights['best_month']}."
 
-    # Forecast only if verified (>= 3 historical months and non-exploded prediction)
-    fore_df, eng = generate_time_series_forecast(filtered_df, periods=90)
-    hist_fc = fore_df[fore_df['is_forecast'] == False]
-    fut_fc = fore_df[fore_df['is_forecast'] == True]
-    if len(hist_fc) >= 3 and not fut_fc.empty and eng != "Baseline Mean Engine":
-        recent_mean = float(hist_fc['yhat'].tail(3).mean())
-        next_m_fc = float(fut_fc.iloc[0]['yhat'])
-        if recent_mean > 0 and 0.3 * recent_mean <= next_m_fc <= 2.5 * recent_mean:
-            story.append(Paragraph("Verified Revenue Forecast", h2_style))
-            fc_dec = 2 if (abs(next_m_fc) < 10000 and round(next_m_fc, 2) % 1 != 0) else 0
-            low_fc = float(fut_fc.iloc[0]['yhat_lower'])
-            high_fc = float(fut_fc.iloc[0]['yhat_upper'])
-            story.append(Paragraph(
-                f"Next month projected revenue ({eng}): {format_currency(next_m_fc, currency_symbol, decimals=fc_dec)} "
-                f"(80% confidence range: {format_currency(low_fc, currency_symbol, decimals=fc_dec)} to {format_currency(high_fc, currency_symbol, decimals=fc_dec)}).",
-                body_style
-            ))
+    if neg_prods:
+        rec2 = f"Review recent month-on-month declines in {neg_prods_str} and compare performance against {fastest_growing_prod}."
+    else:
+        rec2 = f"Review sales volume in {low_city} ({low_city_rev_str}) relative to top-performing {top_city if group_col == 'City' else best_selling_region}."
+
+    if has_status and delivered_rev is not None:
+        non_deliv_rev = total_revenue - delivered_rev
+        nd_dec = 2 if (abs(non_deliv_rev) < 10000 and round(non_deliv_rev, 2) % 1 != 0) else 0
+        rec3 = f"Track non-delivered orders ({format_currency(non_deliv_rev, currency_symbol, decimals=nd_dec)} of Gross Order Value) to improve Delivered Revenue conversion."
+    else:
+        rec3 = f"Focus promotional campaigns around {insights['best_month']} and replicate top-performing {group_col.lower()} ({top_city if group_col == 'City' else best_selling_region}) practices in {low_city}."
+
+    for idx, rec in enumerate([rec1, rec2, rec3], 1):
+        story.append(Paragraph(f"{idx}. {rec}", body_style))
 
     doc.build(story)
     buf.seek(0)
