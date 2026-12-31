@@ -5,7 +5,10 @@ import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime, timedelta
 import io
+import re
 import time
+
+USD_TO_INR = 83
 
 # Set Streamlit Page Configuration
 st.set_page_config(
@@ -122,11 +125,14 @@ def inject_custom_css(animation_mode):
         margin-bottom: 6px;
     }
     .kpi-val {
-        font-size: 1.6rem;
+        font-size: clamp(0.95rem, 1.35vw, 1.45rem);
         font-family: 'Orbitron', sans-serif;
         font-weight: 700;
         color: #ffffff;
         margin-bottom: 4px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
     .kpi-indicator {
         font-size: 0.75rem;
@@ -373,6 +379,42 @@ def _clean_numeric(series):
     return pd.to_numeric(cleaned, errors='coerce')
 
 
+def _detect_currency_from_df(df, cols, candidate_cols):
+    """Detect source currency ('INR', 'USD', or None) from column names or values."""
+    inr_col_re = re.compile(r'(^|[^a-z])(inr|rs|rupee|rupees)([^a-z]|$)')
+    usd_col_re = re.compile(r'(^|[^a-z])(usd|dollar|dollars)([^a-z]|$)')
+
+    # 1. Check matched monetary columns first, then all column names
+    check_order = [c for c in candidate_cols if c] + [c for c in cols if c not in candidate_cols]
+    for col in check_order:
+        cl = col.lower()
+        if '₹' in col or inr_col_re.search(cl):
+            return 'INR'
+        if '$' in col or usd_col_re.search(cl):
+            return 'USD'
+
+    # 2. Check explicit Currency column if present
+    for col in cols:
+        if col.strip().lower() == 'currency':
+            vals = df[col].dropna().astype(str).str.strip().str.upper().unique()
+            if len(vals) == 1:
+                if vals[0] in ('INR', '₹', 'RS'):
+                    return 'INR'
+                if vals[0] in ('USD', '$'):
+                    return 'USD'
+
+    # 3. Check raw string prefixes in monetary columns
+    for col in candidate_cols:
+        if col and col in df.columns and not pd.api.types.is_numeric_dtype(df[col]):
+            sample = df[col].dropna().astype(str).head(20)
+            if sample.str.contains('₹', regex=False).any():
+                return 'INR'
+            if sample.str.contains('$', regex=False).any():
+                return 'USD'
+
+    return None
+
+
 def preprocess_dataset(df):
     cols = [str(c) for c in df.columns.tolist()]
     clean_df = df.copy()
@@ -427,6 +469,8 @@ def preprocess_dataset(df):
                     break
             except Exception:
                 continue
+
+    detected_currency = _detect_currency_from_df(df, cols, [sales_col, price_col])
 
     rename_dict = {}
     if date_col: rename_dict[date_col] = 'Date'
@@ -499,10 +543,11 @@ def preprocess_dataset(df):
         'Region': region_col or 'All (not in file)',
         'Quantity': qty_col or 'Assumed 1 Unit',
         'UnitPrice': price_col or 'Derived from Revenue / Quantity',
-        'Revenue': sales_col or 'Calculated (Quantity * UnitPrice)'
+        'Revenue': sales_col or 'Calculated (Quantity * UnitPrice)',
+        'Source Currency': detected_currency or 'Not detected (default INR)'
     }
 
-    return clean_df, mapped_log
+    return clean_df, mapped_log, detected_currency
 
 # ---------------------------------------------------------
 # EDITABLE DATAFRAME SANITIZATION ENGINE
@@ -751,7 +796,8 @@ def generate_smart_insights(df, filtered_df, currency_symbol='$'):
             growing_prod = growing_candidates.iloc[0]['Product']
             
     # Business Summary Paragraph Builder using dynamic formatting
-    formatted_total_rev = format_currency(total_rev, currency_symbol, decimals=0)
+    rev_decimals = 2 if (abs(total_rev) < 10000 and round(total_rev, 2) % 1 != 0) else 0
+    formatted_total_rev = format_currency(total_rev, currency_symbol, decimals=rev_decimals)
     summary_text = (
         f"Overall Revenue trends show a **{'steady upward' if yoy_growth >= 0 else 'soft contracting'}** momentum "
         f"across active markets, yielding a net sum of **{formatted_total_rev}**. **{best_region}** dominates operational revenue, contributing **{best_region_pct:.1f}%** "
@@ -826,6 +872,8 @@ if 'raw_df' not in st.session_state:
     st.session_state['raw_df'] = generate_sample_data()
     st.session_state['data_source_type'] = "PIPELINE: SYNTHETIC NEURAL DATA"
     st.session_state['active_file_key'] = None
+    st.session_state['detected_currency'] = 'USD'
+    st.session_state['source_currency'] = 'USD'
 
 if data_source == "Use Neural Mock Dataset":
     # If switching back to mock data
@@ -833,6 +881,8 @@ if data_source == "Use Neural Mock Dataset":
         st.session_state['raw_df'] = generate_sample_data()
         st.session_state['data_source_type'] = "PIPELINE: SYNTHETIC NEURAL DATA"
         st.session_state['active_file_key'] = None
+        st.session_state['detected_currency'] = 'USD'
+        st.session_state['source_currency'] = 'USD'
 else:
     if uploaded_file is not None:
         # Create a unique key for the file to prevent infinite reloading
@@ -845,10 +895,12 @@ else:
                 else:
                     loaded_df = pd.read_excel(uploaded_file)
                     
-                processed_df, mapped_cols = preprocess_dataset(loaded_df)
+                processed_df, mapped_cols, detected_curr = preprocess_dataset(loaded_df)
                 st.session_state['raw_df'] = processed_df
                 st.session_state['data_source_type'] = "PIPELINE: INGESTED CORPORATE CORE"
                 st.session_state['active_file_key'] = file_key
+                st.session_state['detected_currency'] = detected_curr
+                st.session_state['source_currency'] = detected_curr if detected_curr is not None else 'INR'
                 st.sidebar.success("Ingested successfully!")
                 
                 with st.sidebar.expander("Column Mapping Diagnostics"):
@@ -878,6 +930,22 @@ selected_currency = st.sidebar.radio(
     options=["Dollar ($)", "Indian Rupees (₹)"],
     horizontal=True
 )
+
+# Source currency selector when uploaded file currency cannot be auto-detected
+if (
+    data_source == "Upload Corporate Dataset"
+    and st.session_state.get('active_file_key') is not None
+    and st.session_state.get('detected_currency') is None
+):
+    source_currency = st.sidebar.radio(
+        "Source currency:",
+        options=["INR", "USD"],
+        index=0,
+        horizontal=True,
+        key=f"source_currency_{filter_state_key}"
+    )
+else:
+    source_currency = st.session_state.get('source_currency', 'USD')
 
 # 1. Country Selection (Cascading top-layer, strictly from active dataset)
 available_countries = sorted(raw_df['Country'].unique().tolist())
@@ -943,10 +1011,17 @@ selected_months_num = st.sidebar.multiselect(
 st.sidebar.markdown("</div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# DYNAMIC CURRENCY SWITCHER LOGIC (ONLY $ AND ₹)
+# DYNAMIC CURRENCY SWITCHER LOGIC (SINGLE-PLACE CONVERSION)
 # ---------------------------------------------------------
-USD_TO_INR = 83.0
-currency_symbol = "₹" if selected_currency == "Indian Rupees (₹)" else "$"
+target_currency = "INR" if selected_currency == "Indian Rupees (₹)" else "USD"
+currency_symbol = "₹" if target_currency == "INR" else "$"
+
+if source_currency == target_currency:
+    conversion_factor = 1.0
+elif source_currency == "INR" and target_currency == "USD":
+    conversion_factor = 1.0 / USD_TO_INR
+else:
+    conversion_factor = float(USD_TO_INR)
 
 # Filter data to calculate context
 filtered_df = raw_df[
@@ -960,9 +1035,9 @@ filtered_df = raw_df[
 if selected_months_num:
     filtered_df = filtered_df[filtered_df['Date'].dt.month.isin(selected_months_num)]
 
-if currency_symbol == "₹" and not filtered_df.empty:
-    filtered_df['UnitPrice'] = (filtered_df['UnitPrice'] * USD_TO_INR).round(2)
-    filtered_df['Revenue'] = (filtered_df['Revenue'] * USD_TO_INR).round(2)
+if conversion_factor != 1.0 and not filtered_df.empty:
+    filtered_df['UnitPrice'] = filtered_df['UnitPrice'] * conversion_factor
+    filtered_df['Revenue'] = filtered_df['Revenue'] * conversion_factor
 
 # ---------------------------------------------------------
 # GENERATE ANALYTICAL BUSINESS INSIGHTS
@@ -1018,11 +1093,13 @@ growth_sign = "+" if growth_val >= 0 else ""
 # Render KPI Columns
 kpi_cols = st.columns(6)
 
+rev_decimals = 2 if (abs(total_revenue) < 10000 and round(total_revenue, 2) % 1 != 0) else 0
+
 with kpi_cols[0]:
     st.markdown(
         f'<div class="kpi-card" style="border-left-color: #a855f7;">'
         f'  <div class="kpi-title">TOTAL REVENUE</div>'
-        f'  <div class="kpi-val">{format_currency(total_revenue, currency_symbol, decimals=0)}</div>'
+        f'  <div class="kpi-val">{format_currency(total_revenue, currency_symbol, decimals=rev_decimals)}</div>'
         f'  <div class="kpi-indicator indicator-up" style="color: #c084fc;">'
         f'    <span>⚡ Strict Yield</span>'
         f'  </div>'
@@ -1044,7 +1121,7 @@ with kpi_cols[2]:
     st.markdown(
         f'<div class="kpi-card" style="border-left-color: #10b981;">'
         f'  <div class="kpi-title">AVERAGE ORDER VALUE</div>'
-        f'  <div class="kpi-val">{format_currency(aov_value, currency_symbol, decimals=0 if currency_symbol=="₹" else 2)}</div>'
+        f'  <div class="kpi-val">{format_currency(aov_value, currency_symbol, decimals=2)}</div>'
         f'  <div class="kpi-indicator indicator-up" style="color: #34d399;">'
         f'    <span>📈 Mean AOV</span>'
         f'  </div>'
