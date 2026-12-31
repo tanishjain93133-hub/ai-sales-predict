@@ -264,7 +264,7 @@ def format_currency(value, symbol='$', decimals=0):
                 formatted = ",".join(groups) + "," + last_three
             return f"{sign}₹{formatted}{decimal_part}"
         else:
-            # Standard formatting for $ and £
+            # Standard formatting for $
             if decimals == 0:
                 return f"{sign}{symbol}{value_abs:,.0f}"
             else:
@@ -334,9 +334,8 @@ def generate_sample_data():
             for country in countries:
                 c_weight = country_weights[country]
                 
-                # Dynamic base currency scaling to make Indian records highly realistic
-                # India: 83.0x scale (Rupees), UK: 0.8x scale (GBP), USA: 1.0x scale (USD)
-                scale_multiplier = 83.0 if country == 'India' else 0.8 if country == 'UK' else 1.0
+                # Base USD pricing across all regions; converted dynamically when Indian Rupees (₹) is selected
+                scale_multiplier = 1.0
                 
                 for region in country_regions[country]:
                     r_weight = region_weights[region]
@@ -832,6 +831,13 @@ raw_df = st.session_state['raw_df']
 st.sidebar.markdown('<div class="sidebar-panel">', unsafe_allow_html=True)
 st.sidebar.markdown("<h4 style='margin-top:0; font-size:0.9rem; color:#34d399;'>NEURAL FILTERS</h4>", unsafe_allow_html=True)
 
+# 0. Currency Filter (Only 2 options: Dollar ($) & Indian Rupees (₹))
+selected_currency = st.sidebar.radio(
+    "Currency:",
+    options=["Dollar ($)", "Indian Rupees (₹)"],
+    horizontal=True
+)
+
 # 1. Country Selection (Cascading top-layer)
 available_countries = sorted(raw_df['Country'].unique().tolist())
 selected_countries = st.sidebar.multiselect("Countries (Default All):", available_countries, default=available_countries)
@@ -875,8 +881,11 @@ selected_months_num = st.sidebar.multiselect(
 st.sidebar.markdown("</div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# DYNAMIC CURRENCY SWITCHER LOGIC
+# DYNAMIC CURRENCY SWITCHER LOGIC (ONLY $ AND ₹)
 # ---------------------------------------------------------
+USD_TO_INR = 83.0
+currency_symbol = "₹" if selected_currency == "Indian Rupees (₹)" else "$"
+
 # Filter data to calculate context
 filtered_df = raw_df[
     raw_df['Country'].isin(active_countries) &
@@ -884,37 +893,14 @@ filtered_df = raw_df[
     raw_df['Product'].isin(active_products) &
     (raw_df['Date'] >= pd.to_datetime(start_filter)) &
     (raw_df['Date'] <= pd.to_datetime(end_filter))
-]
+].copy()
 
 if selected_months_num:
     filtered_df = filtered_df[filtered_df['Date'].dt.month.isin(selected_months_num)]
 
-# Evaluate Dynamic Currency Symbol
-active_countries_present = filtered_df['Country'].unique()
-if len(active_countries_present) == 1:
-    c = str(active_countries_present[0]).strip()
-    if c == "India":
-        currency_symbol = "₹"
-    elif c == "USA" or c == "United States":
-        currency_symbol = "$"
-    elif c == "UK" or c == "United Kingdom":
-        currency_symbol = "£"
-    else:
-        currency_symbol = "$"
-else:
-    # If mixed or empty, check multiselected countries
-    if len(selected_countries) == 1:
-        c = selected_countries[0]
-        if c == "India":
-            currency_symbol = "₹"
-        elif c == "USA" or c == "United States":
-            currency_symbol = "$"
-        elif c == "UK" or c == "United Kingdom":
-            currency_symbol = "£"
-        else:
-            currency_symbol = "$"
-    else:
-        currency_symbol = "$"
+if currency_symbol == "₹" and not filtered_df.empty:
+    filtered_df['UnitPrice'] = (filtered_df['UnitPrice'] * USD_TO_INR).round(2)
+    filtered_df['Revenue'] = (filtered_df['Revenue'] * USD_TO_INR).round(2)
 
 # ---------------------------------------------------------
 # GENERATE ANALYTICAL BUSINESS INSIGHTS
